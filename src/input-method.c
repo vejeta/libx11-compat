@@ -306,17 +306,29 @@ Bool inputMethodHasFocusedIC(void)
     return !!focusedInputConnection;
 }
 
-/* True when a focused IC has host text input running, so the host follows a
- * printable keydown with its commit. An IC focused before any window holds the
- * host's keyboard focus (a client that makes its context at start-up) has
- * text input wanted but not started: the host sends no commit, so a keydown
- * typed then must not wait for one. The flag is only set while an IC is
- * focused and the host reported the start, so it needs no second query. Safe
- * from any thread.
+/* True when a focused IC has host text input running, so the host makes text
+ * for the keys typed. An IC focused before any window holds the host's
+ * keyboard focus (a client that makes its context at start-up) has text input
+ * wanted but not started: the host makes no text, and the keys typed then are
+ * delivered as typed. The flag is only set while an IC is focused and the host
+ * reported the start, so it needs no second query. Safe from any thread.
  */
 Bool inputMethodHasActiveTextInput(void)
 {
     return textInputActive();
+}
+
+Bool inputMethodOwnsKeysOf(Uint32 windowId)
+{
+    HostTextInput now = readHostTextInput();
+    if (!now.active || !now.method)
+        return False;
+#ifdef LIBX11_COMPAT_SDL3
+    return windowId == now.windowId; /* SDL3: text input is per window */
+#else
+    (void) windowId; /* SDL2: text input is application-wide */
+    return True;
+#endif
 }
 
 /* The method focus had left by the time the event was made, NULL when none.
@@ -629,11 +641,11 @@ static void restartOnFocusedWindow(void *unused)
     beginHostTextInput(windowId);
 }
 
-/* Restart host text input after the IC's client window changed, so printable
- * keydowns stay paired with their commits. Only the focused IC owns it. On the
- * window it already runs on the restart is immediate, with no state a queued
- * key could see change; on another window it is a move, which waits for the
- * keys already generated.
+/* Restart host text input after the IC's client window changed, so the host
+ * makes text for the window the IC now serves. Only the focused IC owns it. On
+ * the window it already runs on the restart is immediate, with no state a
+ * queued key could see change; on another window it is a move, which waits for
+ * the keys already generated.
  */
 static void restartHostTextInputForIC(XIC inputConnection)
 {
@@ -1639,8 +1651,8 @@ static char *setICValues(XIC inputConnection,
 
                 /* Retarget SDL's IM window only for the IC that owns focus, so
                  * reconfiguring an unfocused IC does not move or stop the
-                 * focused one's host text input. The restart keeps printable
-                 * keydowns paired with TEXTINPUT.
+                 * focused one's host text input. The restart keeps the host
+                 * making text for the IC's window.
                  */
                 if (focusedInputConnection == inputConnection) {
                     if (GET_XIC_STRUCT(inputConnection)->inputRect)
