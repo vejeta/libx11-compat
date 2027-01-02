@@ -1856,6 +1856,35 @@ static Bool fillStatusAttributes(XIC inputConnection, XVaNestedList returnArgs)
     return fillCommonICAttributes(inputConnection, returnArgs, False);
 }
 
+/* Set the window the IC serves; False when it is no window a client can name.
+ * The windows are set before the restart, which places the candidate box on
+ * them.
+ */
+static Bool setClientWindow(XIC inputConnection, Window clientWindow)
+{
+    if (!IS_TYPE(clientWindow, WINDOW) || clientWindow == SCREEN_WINDOW)
+        return False;
+    _XIC *ic = GET_XIC_STRUCT(inputConnection);
+    ic->client = clientWindow;
+    if (ic->focus == None)
+        ic->focus = clientWindow;
+
+    Window topLevel = clientWindow;
+    while (GET_PARENT(topLevel) != SCREEN_WINDOW)
+        topLevel = GET_PARENT(topLevel);
+    if (!IS_MAPPED_TOP_LEVEL_WINDOW(topLevel))
+        return True;
+    SDL_RaiseWindow(GET_WINDOW_STRUCT(topLevel)->sdlWindow);
+
+    /* The input rect and host text input belong to the IC that owns focus;
+     * reconfiguring an unfocused IC must not retarget or stop the focused one's
+     * IME.
+     */
+    if (focusedInputConnection == inputConnection)
+        askStartForIC(inputConnection, RESTART_ON_FOCUS);
+    return True;
+}
+
 static char *setICListValues(XIC inputConnection,
                              XVaNestedList attributes,
                              Bool allowSetReadOnly)
@@ -1879,28 +1908,8 @@ static char *setICListValues(XIC inputConnection,
                 return key;
             GET_XIC_STRUCT(inputConnection)->style = style;
         } else if (!strcmp(key, XNClientWindow)) {
-            Window clientWindow = (Window) attrs[i++];
-            if (!IS_TYPE(clientWindow, WINDOW) ||
-                clientWindow == SCREEN_WINDOW) {
+            if (!setClientWindow(inputConnection, (Window) attrs[i++]))
                 return key;
-            }
-            Window topLevel = clientWindow;
-            while (GET_PARENT(topLevel) != SCREEN_WINDOW)
-                topLevel = GET_PARENT(topLevel);
-            if (IS_MAPPED_TOP_LEVEL_WINDOW(topLevel)) {
-                SDL_Window *sdlWindow = GET_WINDOW_STRUCT(topLevel)->sdlWindow;
-                SDL_RaiseWindow(sdlWindow);
-
-                /* The input rect and host text input belong to the IC that owns
-                 * focus; reconfiguring an unfocused IC must not retarget or
-                 * stop the focused one's IME.
-                 */
-                if (focusedInputConnection == inputConnection)
-                    askStartForIC(inputConnection, RESTART_ON_FOCUS);
-            }
-            GET_XIC_STRUCT(inputConnection)->client = clientWindow;
-            if (GET_XIC_STRUCT(inputConnection)->focus == None)
-                GET_XIC_STRUCT(inputConnection)->focus = clientWindow;
         } else if (!strcmp(key, XNFocusWindow)) {
             Window focusWindow = (Window) attrs[i++];
             if (!IS_TYPE(focusWindow, WINDOW) || focusWindow == SCREEN_WINDOW)
@@ -1947,29 +1956,8 @@ static char *setICValues(XIC inputConnection,
             if (!styleIsSupported(GET_XIC_STRUCT(inputConnection)->style))
                 break;
         } else if (!strcmp(key, XNClientWindow)) {
-            Window clientWindow = va_arg(arguments, Window);
-            if (!IS_TYPE(clientWindow, WINDOW) ||
-                clientWindow == SCREEN_WINDOW) {
+            if (!setClientWindow(inputConnection, va_arg(arguments, Window)))
                 break;
-            }
-            Window topLevel = clientWindow;
-            while (GET_PARENT(topLevel) != SCREEN_WINDOW)
-                topLevel = GET_PARENT(topLevel);
-            if (IS_MAPPED_TOP_LEVEL_WINDOW(topLevel)) {
-                SDL_Window *sdlWindow = GET_WINDOW_STRUCT(topLevel)->sdlWindow;
-                SDL_RaiseWindow(sdlWindow);
-
-                /* Retarget SDL's IM window only for the IC that owns focus, so
-                 * reconfiguring an unfocused IC does not move or stop the
-                 * focused one's host text input. The restart keeps the host
-                 * making text for the IC's window.
-                 */
-                if (focusedInputConnection == inputConnection)
-                    askStartForIC(inputConnection, RESTART_ON_FOCUS);
-            }
-            GET_XIC_STRUCT(inputConnection)->client = clientWindow;
-            if (GET_XIC_STRUCT(inputConnection)->focus == None)
-                GET_XIC_STRUCT(inputConnection)->focus = clientWindow;
         } else if (!strcmp(key, XNFocusWindow)) {
             Window focusWindow = va_arg(arguments, Window);
             if (!IS_TYPE(focusWindow, WINDOW) || focusWindow == SCREEN_WINDOW)

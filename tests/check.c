@@ -22552,6 +22552,56 @@ static int test_im_release_follows_its_press(Display *display)
     return 1;
 }
 
+#ifdef LIBX11_COMPAT_SDL3
+/* A focused context that names another client window shows its candidates over
+ * that one, not over the window it served before. SDL2 tells nobody where its
+ * candidate box is, so only SDL3 can be asked.
+ */
+static int test_im_candidates_follow_the_client_window(Display *display)
+{
+    Window win = open_host_focus_window(display);
+    CHECK(win != None, "im-area: no focused window");
+    Window first = XCreateSimpleWindow(display, win, 10, 10, 50, 50, 0, 0, 0);
+    Window second = XCreateSimpleWindow(display, win, 70, 90, 50, 50, 0, 0, 0);
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-area: XOpenIM failed");
+    XRectangle area = {1, 2, 20, 15};
+    XVaNestedList preedit = XVaCreateNestedList(0, XNArea, &area, NULL);
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditArea | XIMStatusNothing,
+                       XNClientWindow, first, XNPreeditAttributes, preedit,
+                       NULL);
+    CHECK(ic, "im-area: XCreateIC failed");
+    SDL_Window *host = GET_WINDOW_STRUCT(win)->sdlWindow;
+    XSetICFocus(ic);
+    XPending(display);
+    SDL_Rect before = {0, 0, 0, 0};
+    SDL_GetTextInputArea(host, &before, NULL);
+
+    XSetICValues(ic, XNClientWindow, second, NULL);
+    XPending(display);
+    SDL_Rect after = {0, 0, 0, 0};
+    SDL_GetTextInputArea(host, &after, NULL);
+
+    XVaNestedList back = XVaCreateNestedList(0, XNClientWindow, first, NULL);
+    XSetICValues(ic, XNVaNestedList, back, NULL);
+    XPending(display);
+    SDL_Rect again = {0, 0, 0, 0};
+    SDL_GetTextInputArea(host, &again, NULL);
+
+    XFree(back);
+    XFree(preedit);
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    CHECK(before.x == 11 && before.y == 12, "im-area: the setup is wrong");
+    CHECK(after.x == 71 && after.y == 92,
+          "im-area: the candidates stayed over the window served before");
+    CHECK(again.x == 11 && again.y == 12,
+          "im-area: a window named in a list did not move the candidates");
+    return 1;
+}
+#endif
+
 /* A held letter is typed once for each repeat the host makes text for. macOS
  * makes that text only when SDL is told not to open the accents menu.
  */
@@ -23338,6 +23388,10 @@ int main(void)
     run_test("im_option_chord_gives_no_release",
              test_im_option_chord_gives_no_release);
     run_test("im_release_follows_its_press", test_im_release_follows_its_press);
+#ifdef LIBX11_COMPAT_SDL3
+    run_test("im_candidates_follow_the_client_window",
+             test_im_candidates_follow_the_client_window);
+#endif
     run_test("im_held_letter_repeats", test_im_held_letter_repeats);
     run_test("im_keys_held_together_leave_no_release",
              test_im_keys_held_together_leave_no_release);
