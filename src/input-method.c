@@ -840,8 +840,8 @@ static void askHostTextInput(const TextInputRequest *request)
 
 static CandidateArea candidateAreaOf(const _XIC *ic);
 
-/* True while the IC's method can have host text input. XCloseIM marks it closing
- * before it detaches its ICs. Call it with hostTextInputLock held.
+/* True while the IC's method can have host text input. XCloseIM marks it
+ * closing before it detaches its ICs. Call it with hostTextInputLock held.
  */
 static Bool methodIsOpenLocked(XIC inputConnection)
 {

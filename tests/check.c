@@ -22567,9 +22567,9 @@ static int test_im_candidates_follow_the_client_window(Display *display)
     CHECK(im, "im-area: XOpenIM failed");
     XRectangle area = {1, 2, 20, 15};
     XVaNestedList preedit = XVaCreateNestedList(0, XNArea, &area, NULL);
-    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditArea | XIMStatusNothing,
-                       XNClientWindow, first, XNPreeditAttributes, preedit,
-                       NULL);
+    XIC ic =
+        XCreateIC(im, XNInputStyle, XIMPreeditArea | XIMStatusNothing,
+                  XNClientWindow, first, XNPreeditAttributes, preedit, NULL);
     CHECK(ic, "im-area: XCreateIC failed");
     SDL_Window *host = GET_WINDOW_STRUCT(win)->sdlWindow;
     XSetICFocus(ic);
