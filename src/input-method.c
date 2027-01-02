@@ -124,8 +124,10 @@ static void deferPreedit(XIC ic, const char *text, int caret)
  * belongs to the focused IC's XIM when the text arrives. Bounded so a client
  * that drops commit events without looking them up cannot grow this without
  * limit. Under hostTextInputLock, so none is queued for a method that closed
- * meanwhile. focusedInputConnection and the preedit state are not guarded: they
- * assume the single-threaded host event loop the rest of the layer relies on.
+ * meanwhile. focusedInputConnection is written under it too, and read under it
+ * where the focus and host text input must agree. Its other reads and the
+ * preedit state are not guarded: they assume the single-threaded host event
+ * loop the rest of the layer relies on.
  */
 static PendingCommit *pendingCommits = NULL;
 static unsigned long nextCommitId = 1;
@@ -838,25 +840,27 @@ static void askHostTextInput(const TextInputRequest *request)
 
 static CandidateArea candidateAreaOf(const _XIC *ic);
 
-/* The IC that its caller found focused wants host text input. Text input that
- * runs already is its method's from now on, also while a move to another window
- * waits, unless it is abandoned: then the method starts after the keys that
- * wait. What is wanted and the request change under one lock, here and below,
- * so that calls from two threads leave both saying the same. The caller passes
- * the IC, because another thread can move the focus meanwhile. That thread
- * clears the focus before it asks for its stop, so an IC that is still focused
- * under the lock has no stop behind it that this start would undo.
+/* True while the IC's method can have host text input. XCloseIM marks it closing
+ * before it detaches its ICs. Call it with hostTextInputLock held.
  */
-static void askStartForIC(XIC inputConnection, TextInputChange change)
+static Bool methodIsOpenLocked(XIC inputConnection)
+{
+    XIM method = XIMOfIC(inputConnection);
+    return method && !method->closing;
+}
+
+/* The focused IC wants host text input. Text input that runs already is its
+ * method's from now on, also while a move to another window waits, unless it is
+ * abandoned: then the method starts after the keys that wait. Call it with
+ * hostTextInputLock held, in the section that set or checked the focus: the
+ * focus, what is wanted and the request change together, here and in
+ * releaseFocus, so that calls from two threads leave all three saying the same.
+ */
+static void mergeStartForICLocked(XIC inputConnection, TextInputChange change)
 {
     TextInputRequest request = {
         .change = change,
         .area = candidateAreaOf(GET_XIC_STRUCT(inputConnection))};
-    pthread_mutex_lock(&hostTextInputLock);
-    if (focusedInputConnection != inputConnection) {
-        pthread_mutex_unlock(&hostTextInputLock);
-        return;
-    }
     XIM method = XIMOfIC(inputConnection);
     wantedTextInput.focused = True;
     wantedTextInput.method = method;
@@ -865,20 +869,37 @@ static void askStartForIC(XIC inputConnection, TextInputChange change)
         setHostTextInputLocked(
             (HostTextInput) {True, hostTextInput.windowId, method, False});
     mergeTextInputRequest(&requestedTextInput, &request);
-    pthread_mutex_unlock(&hostTextInputLock);
-    inputMethodSettleTextInput();
 }
 
-/* The IC lost focus, so nothing starts text input until one is focused. */
-static void askStopForLostFocus(void)
+/* Give the IC the focus and ask for its text input, unless its method closed
+ * since the caller looked.
+ */
+static void takeFocus(XIC inputConnection)
 {
-    TextInputRequest request = {.change = STOP_AFTER_WAITING_KEYS,
-                                .stopPolicy = KEEP_QUEUED_TEXT};
     pthread_mutex_lock(&hostTextInputLock);
-    wantedTextInput.focused = False;
-    mergeTextInputRequest(&requestedTextInput, &request);
+    Bool open = methodIsOpenLocked(inputConnection);
+    if (open) {
+        focusedInputConnection = inputConnection;
+        mergeStartForICLocked(inputConnection, START_ON_FOCUS);
+    }
     pthread_mutex_unlock(&hostTextInputLock);
-    inputMethodSettleTextInput();
+    if (open)
+        inputMethodSettleTextInput();
+}
+
+/* The IC serves another window now. When it holds the focus, the host is to
+ * make text for that one.
+ */
+static void restartFocused(XIC inputConnection)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    Bool restarts = focusedInputConnection == inputConnection &&
+                    methodIsOpenLocked(inputConnection);
+    if (restarts)
+        mergeStartForICLocked(inputConnection, RESTART_ON_FOCUS);
+    pthread_mutex_unlock(&hostTextInputLock);
+    if (restarts)
+        inputMethodSettleTextInput();
 }
 
 /* The method is closed. It owns no key or text from here on, whichever thread
@@ -1018,28 +1039,46 @@ static void discardPreedit(_XIC *ic)
         deferredPreeditIC = NULL;
 }
 
-/* Text already queued for this IC is still its method's once focus leaves. */
-static void noteDeparture(XIC inputConnection)
+/* Text already queued for this IC is still its method's once focus leaves. Call
+ * it with hostTextInputLock held.
+ */
+static void noteFocusLeavesLocked(XIC inputConnection)
 {
-    if (!inputConnection)
-        return;
-    pthread_mutex_lock(&hostTextInputLock);
     if (hostTextInput.active && !hostTextInput.abandoned)
         noteDepartureLocked(XIMOfIC(inputConnection));
+}
+
+/* Take the focus from the IC and ask for the stop, unless another IC took the
+ * focus since the caller looked: that one keeps it, and its text input. Nothing
+ * starts text input until an IC is focused again.
+ */
+static void releaseFocus(XIC inputConnection)
+{
+    TextInputRequest request = {.change = STOP_AFTER_WAITING_KEYS,
+                                .stopPolicy = KEEP_QUEUED_TEXT};
+    pthread_mutex_lock(&hostTextInputLock);
+    Bool held = focusedInputConnection == inputConnection;
+    if (held) {
+        noteFocusLeavesLocked(inputConnection);
+        focusedInputConnection = NULL;
+        wantedTextInput.focused = False;
+        mergeTextInputRequest(&requestedTextInput, &request);
+    }
     pthread_mutex_unlock(&hostTextInputLock);
+    if (held)
+        inputMethodSettleTextInput();
 }
 
 void inputMethodUnsetFocus(XIC inputConnection)
 {
-    if (inputConnection && focusedInputConnection != inputConnection)
+    if (!inputConnection || focusedInputConnection != inputConnection)
         return;
-    if (focusedInputConnection)
-        inputMethodHandlePreedit("", 0);
+    inputMethodHandlePreedit("", 0);
 
     /* The clear above can fire a done callback that re-focuses another IC; do
      * not clobber that. Only finish the unset when this IC still holds focus.
      */
-    if (inputConnection && focusedInputConnection != inputConnection)
+    if (focusedInputConnection != inputConnection)
         return;
 
     /* If that clear was only deferred (we were called from inside a preedit
@@ -1047,11 +1086,8 @@ void inputMethodUnsetFocus(XIC inputConnection)
      * deferred update, so the IC is not stuck mid-preedit and skipping its
      * start callback when focused again.
      */
-    if (focusedInputConnection)
-        discardPreedit(GET_XIC_STRUCT(focusedInputConnection));
-    noteDeparture(focusedInputConnection);
-    focusedInputConnection = NULL;
-    askStopForLostFocus();
+    discardPreedit(GET_XIC_STRUCT(inputConnection));
+    releaseFocus(inputConnection);
 }
 
 /* Drop the preedit window entirely, used when the IC goes away or retargets. */
@@ -1500,12 +1536,13 @@ Status XCloseIM(XIM inputMethod)
     pthread_mutex_lock(&hostTextInputLock);
     Bool closing = inputMethod->closing;
     inputMethod->closing = True;
-    Bool focused = XIMOfIC(focusedInputConnection) == inputMethod;
+    XIC focused = focusedInputConnection;
+    if (XIMOfIC(focused) != inputMethod)
+        focused = NULL;
     pthread_mutex_unlock(&hostTextInputLock);
     if (closing)
         return 0;
-    if (focused)
-        inputMethodUnsetFocus(focusedInputConnection);
+    inputMethodUnsetFocus(focused);
 
     /* All at once, so no other thread finds the method half removed. */
     Bool keysWait = inputMethodKeydownAwaitsConversion();
@@ -1880,8 +1917,7 @@ static Bool setClientWindow(XIC inputConnection, Window clientWindow)
      * reconfiguring an unfocused IC must not retarget or stop the focused one's
      * IME.
      */
-    if (focusedInputConnection == inputConnection)
-        askStartForIC(inputConnection, RESTART_ON_FOCUS);
+    restartFocused(inputConnection);
     return True;
 }
 
@@ -2105,8 +2141,7 @@ char *XGetICValues(XIC inputConnection, ...)
 static Bool methodIsOpen(XIC inputConnection)
 {
     pthread_mutex_lock(&hostTextInputLock);
-    XIM im = XIMOfIC(inputConnection);
-    Bool open = im && !im->closing;
+    Bool open = methodIsOpenLocked(inputConnection);
     pthread_mutex_unlock(&hostTextInputLock);
     return open;
 }
@@ -2128,7 +2163,9 @@ void XSetICFocus(XIC inputConnection)
      */
     XIC previous = focusedInputConnection;
     if (previous && previous != inputConnection) {
-        noteDeparture(previous);
+        pthread_mutex_lock(&hostTextInputLock);
+        noteFocusLeavesLocked(previous);
+        pthread_mutex_unlock(&hostTextInputLock);
         pendingFocusTarget = inputConnection;
         inputMethodHandlePreedit("", 0);
         Bool targetAlive = pendingFocusTarget == inputConnection;
@@ -2138,8 +2175,7 @@ void XSetICFocus(XIC inputConnection)
         if (focusedInputConnection == previous)
             discardPreedit(GET_XIC_STRUCT(previous));
     }
-    focusedInputConnection = inputConnection;
-    askStartForIC(inputConnection, START_ON_FOCUS);
+    takeFocus(inputConnection);
 }
 
 char *XGetIMValues(XIM inputMethod, ...)
