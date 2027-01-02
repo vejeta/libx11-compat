@@ -59,6 +59,18 @@ typedef struct {
 static HostTextInput hostTextInput = {False, 0, NULL, False};
 static pthread_mutex_t hostTextInputLock = PTHREAD_MUTEX_INITIALIZER;
 
+/* The IC that has the focus now. Another thread can move the focus as soon as
+ * this returns, so a caller that acts on both the focus and host text input
+ * reads focusedInputConnection inside its own hostTextInputLock section.
+ */
+static XIC focusedIC(void)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    XIC focused = focusedInputConnection;
+    pthread_mutex_unlock(&hostTextInputLock);
+    return focused;
+}
+
 /* Where an IC wants the candidate window: a rectangle in one of its windows.
  * The window is None when it asked for no place.
  */
@@ -124,10 +136,9 @@ static void deferPreedit(XIC ic, const char *text, int caret)
  * belongs to the focused IC's XIM when the text arrives. Bounded so a client
  * that drops commit events without looking them up cannot grow this without
  * limit. Under hostTextInputLock, so none is queued for a method that closed
- * meanwhile. focusedInputConnection is written under it too, and read under it
- * where the focus and host text input must agree. Its other reads and the
- * preedit state are not guarded: they assume the single-threaded host event
- * loop the rest of the layer relies on.
+ * meanwhile. focusedInputConnection is read and written under it too. The
+ * preedit state is not guarded: it assumes the single-threaded host event loop
+ * the rest of the layer relies on.
  */
 static PendingCommit *pendingCommits = NULL;
 static unsigned long nextCommitId = 1;
@@ -367,7 +378,7 @@ void inputMethodConsumePendingText(unsigned long commitId)
 
 Bool inputMethodHasFocusedIC(void)
 {
-    return !!focusedInputConnection;
+    return !!focusedIC();
 }
 
 /* True when a focused IC has host text input running, so the host makes text
@@ -435,8 +446,8 @@ XIM inputMethodTextOwner(const SDL_Event *event)
 
 Bool inputMethodHasActivePreedit(void)
 {
-    return focusedInputConnection &&
-           GET_XIC_STRUCT(focusedInputConnection)->preeditActive;
+    XIC focused = focusedIC();
+    return focused && GET_XIC_STRUCT(focused)->preeditActive;
 }
 
 /* What a stop does with text already queued for the window. A context that lost
@@ -1071,14 +1082,14 @@ static void releaseFocus(XIC inputConnection)
 
 void inputMethodUnsetFocus(XIC inputConnection)
 {
-    if (!inputConnection || focusedInputConnection != inputConnection)
+    if (!inputConnection || focusedIC() != inputConnection)
         return;
     inputMethodHandlePreedit("", 0);
 
     /* The clear above can fire a done callback that re-focuses another IC; do
      * not clobber that. Only finish the unset when this IC still holds focus.
      */
-    if (focusedInputConnection != inputConnection)
+    if (focusedIC() != inputConnection)
         return;
 
     /* If that clear was only deferred (we were called from inside a preedit
@@ -1270,24 +1281,22 @@ static void applyTextInputRectForIC(XIC inputConnection)
         .area = candidateAreaOf(GET_XIC_STRUCT(inputConnection))};
     if (request.area.window == None)
         return;
-    if (inputConnection == focusedInputConnection) {
-        pthread_mutex_lock(&hostTextInputLock);
+    pthread_mutex_lock(&hostTextInputLock);
+    if (inputConnection == focusedInputConnection)
         wantedTextInput.area = request.area;
-        pthread_mutex_unlock(&hostTextInputLock);
-    }
+    pthread_mutex_unlock(&hostTextInputLock);
     askHostTextInput(&request);
 }
 
 static void handlePreeditImpl(const char *text, int caret)
 {
-    if (!focusedInputConnection)
-        return;
-
     /* User preedit callbacks below can re-enter Xlib and XDestroyIC or unfocus
      * this IC. Capture it so each callback can be followed by a check that
      * bails before touching freed or no-longer-focused state.
      */
-    XIC self = focusedInputConnection;
+    XIC self = focusedIC();
+    if (!self)
+        return;
     _XIC *ic = GET_XIC_STRUCT(self);
     const char *s = text ? text : "";
     free(ic->preeditText);
@@ -1319,7 +1328,7 @@ static void handlePreeditImpl(const char *text, int caret)
              * destroying (focus unchanged, IC still alive) keep going so the
              * done callback below still fires and start/done stay balanced.
              */
-            if (focusedInputConnection != self)
+            if (focusedIC() != self)
                 return;
         }
     }
@@ -1348,7 +1357,7 @@ static void handlePreeditImpl(const char *text, int caret)
         };
         ic->preeditDrawCallback.callback(
             (XIM) self, ic->preeditDrawCallback.client_data, (XPointer) &draw);
-        if (focusedInputConnection != self)
+        if (focusedIC() != self)
             return;
         if (!ic->destroying && ic->hasPreeditCaretCallback &&
             ic->preeditCaretCallback.callback) {
@@ -1360,7 +1369,7 @@ static void handlePreeditImpl(const char *text, int caret)
             ic->preeditCaretCallback.callback(
                 (XIM) self, ic->preeditCaretCallback.client_data,
                 (XPointer) &caretCb);
-            if (focusedInputConnection != self)
+            if (focusedIC() != self)
                 return;
         }
     }
@@ -1387,7 +1396,7 @@ void inputMethodHandlePreedit(const char *text, int caret)
      * would strand the composition. Teardown drops focus, which voids it.
      */
     if (handlingPreedit) {
-        deferPreedit(focusedInputConnection, text, caret);
+        deferPreedit(focusedIC(), text, caret);
         return;
     }
     handlingPreedit = True;
@@ -1396,8 +1405,8 @@ void inputMethodHandlePreedit(const char *text, int caret)
     /* Applying one can raise the next. Each normally comes from a queued event,
      * so the bound only stops a callback that feeds itself.
      */
-    for (int round = 0; round < 16 && deferredPreeditIC &&
-                        deferredPreeditIC == focusedInputConnection;
+    for (int round = 0;
+         round < 16 && deferredPreeditIC && deferredPreeditIC == focusedIC();
          round++) {
         char *nested = deferredPreeditText;
         deferredPreeditText = NULL;
@@ -1422,7 +1431,7 @@ char *XmbResetIC(XIC inputConnection)
      */
     char *text = ic->preeditText;
     ic->preeditText = NULL;
-    if (focusedInputConnection == inputConnection) {
+    if (focusedIC() == inputConnection) {
         Bool hadPreedit = text || ic->preeditActive;
         if (inputMethodQueuedCommitEndsPreedit(XIMOfIC(inputConnection))) {
             /* Returning it too would deliver the composition twice. */
@@ -1436,10 +1445,10 @@ char *XmbResetIC(XIC inputConnection)
         TextInputRequest clear = {.change = CHANGE_NOTHING,
                                   .clearComposition = True};
         askHostTextInput(&clear);
-        if (focusedInputConnection != inputConnection)
+        if (focusedIC() != inputConnection)
             return text;
         applyTextInputRectForIC(inputConnection);
-        if (focusedInputConnection != inputConnection)
+        if (focusedIC() != inputConnection)
             return text;
         inputMethodDiscardQueuedPreedit();
         if (hadPreedit)
@@ -1493,8 +1502,7 @@ void inputMethodReset(void)
     /* Drop focus and all queued commits on final XCloseDisplay. Unsetting focus
      * clears active preedit and stops host text input.
      */
-    if (focusedInputConnection)
-        inputMethodUnsetFocus(focusedInputConnection);
+    inputMethodUnsetFocus(focusedIC());
     if (textInputActive())
         runOnMainThread(endHostTextInputOnMain, NULL);
     forgetDepartures();
@@ -2059,7 +2067,7 @@ XIC XCreateIC(XIM inputMethod, ...)
         XDestroyIC(inputConnection);
         return NULL;
     }
-    if (!focusedInputConnection)
+    if (!focusedIC())
         XSetICFocus(inputConnection);
     return inputConnection;
 }
@@ -2161,7 +2169,7 @@ void XSetICFocus(XIC inputConnection)
      * as the pending target so XDestroyIC nulls it and we bail instead of
      * dereferencing freed memory.
      */
-    XIC previous = focusedInputConnection;
+    XIC previous = focusedIC();
     if (previous && previous != inputConnection) {
         pthread_mutex_lock(&hostTextInputLock);
         noteFocusLeavesLocked(previous);
@@ -2172,7 +2180,7 @@ void XSetICFocus(XIC inputConnection)
         pendingFocusTarget = NULL;
         if (!targetAlive)
             return;
-        if (focusedInputConnection == previous)
+        if (focusedIC() == previous)
             discardPreedit(GET_XIC_STRUCT(previous));
     }
     takeFocus(inputConnection);
